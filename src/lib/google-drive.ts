@@ -1,6 +1,11 @@
 import { google } from "googleapis";
 import { Readable } from "stream";
 import { prisma } from "./prisma";
+import { withLock } from "./async-lock";
+
+const FOLDER_MIME = "application/vnd.google-apps.folder";
+
+type Drive = Awaited<ReturnType<typeof getDriveClient>>;
 
 /**
  * Whether Google Drive I/O is enabled. Set SKIP_DRIVE=true (e.g. in CI / local
@@ -72,35 +77,102 @@ export async function getDriveClient(userId: string) {
   return google.drive({ version: "v3", auth: oauth2 });
 }
 
-/** Ensure HeirloomAudio root folder exists in the user's Drive, return its ID */
-export async function ensureRootFolder(userId: string): Promise<string> {
-  const user = await prisma.user.findUnique({ where: { id: userId } });
-  if (user?.driveRootFolderId) return user.driveRootFolderId;
+/**
+ * Escape a value for interpolation into a Drive `q` query string.
+ *
+ * Book titles routinely contain apostrophes ("Tristan's Book"), which would
+ * otherwise terminate the quoted literal and produce a malformed query.
+ */
+export function escapeDriveQueryValue(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+}
 
-  const drive = await getDriveClient(userId);
+/**
+ * Folders under `parentId` named exactly `name`, oldest first.
+ *
+ * The sort is deterministic (createdTime, then id) so that every racing caller
+ * independently agrees on which duplicate is canonical.
+ */
+async function listFoldersByName(drive: Drive, parentId: string, name: string) {
+  const res = await drive.files.list({
+    q:
+      `name='${escapeDriveQueryValue(name)}' and mimeType='${FOLDER_MIME}' ` +
+      `and trashed=false and '${parentId}' in parents`,
+    fields: "files(id,createdTime)",
+  });
+  return (res.data.files ?? [])
+    .slice()
+    .sort(
+      (a, b) =>
+        (a.createdTime ?? "").localeCompare(b.createdTime ?? "") ||
+        (a.id ?? "").localeCompare(b.id ?? "")
+    );
+}
 
-  // Check if folder already exists (handles re-installs)
-  const existing = await drive.files.list({
-    q: `name='HeirloomAudio' and mimeType='application/vnd.google-apps.folder' and trashed=false and 'root' in parents`,
+/** Non-folder files under `parentId` named exactly `name`. */
+async function listFilesByName(drive: Drive, parentId: string, name: string) {
+  const res = await drive.files.list({
+    q:
+      `name='${escapeDriveQueryValue(name)}' and mimeType!='${FOLDER_MIME}' ` +
+      `and trashed=false and '${parentId}' in parents`,
     fields: "files(id)",
   });
-  if (existing.data.files?.length) {
-    const folderId = existing.data.files[0].id!;
+  return res.data.files ?? [];
+}
+
+/**
+ * Resolve the single folder named `name` under `parentId`, creating it if absent.
+ *
+ * Check-then-create is a race, and it has already duplicated folders in real
+ * Drives (two same-named book folders created ~20ms apart, with the cover in
+ * one and chapters/ in the other). Two layers close it:
+ *
+ *  1. `withLock` serializes callers inside this process — the case that
+ *     actually happens, since a take backup and a cover upload are both fired
+ *     in the background from the same request handler.
+ *  2. After creating we re-list and keep the OLDEST match, deleting the folder
+ *     we just made if someone else won. That covers races this process cannot
+ *     see, and the folder we delete is one we created moments ago and never
+ *     wrote to, so nothing can be lost with it.
+ */
+async function ensureFolder(drive: Drive, parentId: string, name: string): Promise<string> {
+  return withLock(`drive-folder:${parentId}:${name}`, async () => {
+    const existing = await listFoldersByName(drive, parentId, name);
+    if (existing.length) return existing[0].id!;
+
+    const created = await drive.files.create({
+      requestBody: { name, mimeType: FOLDER_MIME, parents: [parentId] },
+      fields: "id",
+    });
+    const createdId = created.data.id!;
+
+    const after = await listFoldersByName(drive, parentId, name);
+    const canonical = after[0]?.id ?? createdId;
+    if (canonical !== createdId) {
+      await drive.files.delete({ fileId: createdId }).catch(() => {});
+    }
+    return canonical;
+  });
+}
+
+/** Ensure HeirloomAudio root folder exists in the user's Drive, return its ID */
+export async function ensureRootFolder(userId: string): Promise<string> {
+  return withLock(`drive-root:${userId}`, async () => {
+    // Re-read inside the lock: a caller queued ahead of us may have just
+    // created and cached the folder.
+    const user = await prisma.user.findUnique({ where: { id: userId } });
+    if (user?.driveRootFolderId) return user.driveRootFolderId;
+
+    const drive = await getDriveClient(userId);
+    const folderId = await ensureFolder(drive, "root", "HeirloomAudio");
+
     await prisma.user.update({ where: { id: userId }, data: { driveRootFolderId: folderId } });
     return folderId;
-  }
-
-  const res = await drive.files.create({
-    requestBody: { name: "HeirloomAudio", mimeType: "application/vnd.google-apps.folder" },
-    fields: "id",
   });
-  const folderId = res.data.id!;
-  await prisma.user.update({ where: { id: userId }, data: { driveRootFolderId: folderId } });
-  return folderId;
 }
 
 /** Verify a Drive folder ID still exists, return true if it does */
-async function driveItemExists(drive: Awaited<ReturnType<typeof getDriveClient>>, fileId: string): Promise<boolean> {
+async function driveItemExists(drive: Drive, fileId: string): Promise<boolean> {
   try {
     await drive.files.get({ fileId, fields: "id,trashed" });
     return true;
@@ -111,58 +183,41 @@ async function driveItemExists(drive: Awaited<ReturnType<typeof getDriveClient>>
 
 /** Ensure a book folder exists inside the root folder, return its ID */
 export async function ensureBookFolder(userId: string, bookId: string): Promise<string> {
-  const book = await prisma.book.findUnique({ where: { id: bookId } });
-  if (!book) throw new Error("Book not found");
+  return withLock(`drive-book:${bookId}`, async () => {
+    const book = await prisma.book.findUnique({ where: { id: bookId } });
+    if (!book) throw new Error("Book not found");
 
-  const drive = await getDriveClient(userId);
+    const drive = await getDriveClient(userId);
 
-  // Verify cached folder still exists in Drive before trusting it
-  if (book.driveFolderId && await driveItemExists(drive, book.driveFolderId)) {
-    return book.driveFolderId;
-  }
+    // Verify cached folder still exists in Drive before trusting it
+    if (book.driveFolderId && (await driveItemExists(drive, book.driveFolderId))) {
+      return book.driveFolderId;
+    }
 
-  // Folder missing or deleted — clear the cached ID and recreate
-  if (book.driveFolderId) {
-    await prisma.book.update({ where: { id: bookId }, data: { driveFolderId: null } });
-  }
+    // Folder missing or deleted — clear the cached ID and recreate
+    if (book.driveFolderId) {
+      await prisma.book.update({ where: { id: bookId }, data: { driveFolderId: null } });
+    }
 
-  const rootFolderId = await ensureRootFolder(userId);
+    const rootFolderId = await ensureRootFolder(userId);
 
-  // Include short ID in folder name to handle duplicate book titles
-  const shortId = bookId.slice(-6).toUpperCase();
-  const res = await drive.files.create({
-    requestBody: {
-      name: `${book.title} [${shortId}]`,
-      mimeType: "application/vnd.google-apps.folder",
-      parents: [rootFolderId],
-    },
-    fields: "id",
+    // Include short ID in folder name to handle duplicate book titles. Looking
+    // the name up before creating also re-adopts the existing folder when the
+    // DB has lost the cached ID (e.g. restored from a backup) instead of
+    // stranding the book's files in an abandoned twin.
+    const shortId = bookId.slice(-6).toUpperCase();
+    const folderId = await ensureFolder(drive, rootFolderId, `${book.title} [${shortId}]`);
+
+    await prisma.book.update({ where: { id: bookId }, data: { driveFolderId: folderId } });
+    return folderId;
   });
-  const folderId = res.data.id!;
-  await prisma.book.update({ where: { id: bookId }, data: { driveFolderId: folderId } });
-  return folderId;
 }
 
 /** Ensure chapters subfolder exists inside a book folder, return its ID */
 export async function ensureChaptersFolder(userId: string, bookId: string): Promise<string> {
   const bookFolderId = await ensureBookFolder(userId, bookId);
   const drive = await getDriveClient(userId);
-
-  const existing = await drive.files.list({
-    q: `'${bookFolderId}' in parents and name='chapters' and mimeType='application/vnd.google-apps.folder' and trashed=false`,
-    fields: "files(id)",
-  });
-  if (existing.data.files?.length) return existing.data.files[0].id!;
-
-  const res = await drive.files.create({
-    requestBody: {
-      name: "chapters",
-      mimeType: "application/vnd.google-apps.folder",
-      parents: [bookFolderId],
-    },
-    fields: "id",
-  });
-  return res.data.id!;
+  return ensureFolder(drive, bookFolderId, "chapters");
 }
 
 /** Upload audio buffer to Drive, return { fileId, webViewLink } */
@@ -183,17 +238,7 @@ export async function uploadAudioToDrive(
   });
   const fileId = res.data.id!;
 
-  // Verify the Drive copy is complete before it's trusted as the backup of
-  // record: its reported size must match the source bytes. On mismatch, remove
-  // the partial/corrupt file and throw so the caller retries rather than
-  // marking a bad upload as backed up.
-  const reportedSize = res.data.size ?? (await drive.files.get({ fileId, fields: "size" })).data.size;
-  if (!sizeMatches(buffer.length, reportedSize)) {
-    await drive.files.delete({ fileId }).catch(() => {});
-    throw new Error(
-      `Drive upload size mismatch for ${fileName}: expected ${buffer.length} bytes, Drive reported ${reportedSize ?? "none"}`
-    );
-  }
+  await verifyUploadedSize(drive, fileId, fileName, buffer.length, res.data.size);
 
   await drive.permissions.create({
     fileId,
@@ -210,6 +255,30 @@ export async function uploadAudioToDrive(
 export function sizeMatches(expected: number, reported: string | number | null | undefined): boolean {
   if (reported == null) return false;
   return Number(reported) === expected;
+}
+
+/**
+ * Confirm a freshly-uploaded Drive file is complete before it is trusted.
+ *
+ * Drive's reported size must match the bytes we sent. On mismatch the partial
+ * file is removed and we throw, so the caller retries rather than recording a
+ * truncated upload as good. `reportedSize` is the size returned by the create
+ * call when available; otherwise it is fetched.
+ */
+async function verifyUploadedSize(
+  drive: Drive,
+  fileId: string,
+  fileName: string,
+  expectedBytes: number,
+  reportedSize: string | number | null | undefined
+): Promise<void> {
+  const size = reportedSize ?? (await drive.files.get({ fileId, fields: "size" })).data.size;
+  if (sizeMatches(expectedBytes, size)) return;
+
+  await drive.files.delete({ fileId }).catch(() => {});
+  throw new Error(
+    `Drive upload size mismatch for ${fileName}: expected ${expectedBytes} bytes, Drive reported ${size ?? "none"}`
+  );
 }
 
 /** Upload cover image to Drive book folder */
@@ -251,30 +320,18 @@ export async function uploadExportToDrive(
 ): Promise<{ fileId: string }> {
   const bookFolderId = await ensureBookFolder(userId, bookId);
   const drive = await getDriveClient(userId);
-
-  // Ensure exports subfolder
-  const existing = await drive.files.list({
-    q: `'${bookFolderId}' in parents and name='exports' and mimeType='application/vnd.google-apps.folder' and trashed=false`,
-    fields: "files(id)",
-  });
-  let exportsFolderId: string;
-  if (existing.data.files?.length) {
-    exportsFolderId = existing.data.files[0].id!;
-  } else {
-    const res = await drive.files.create({
-      requestBody: { name: "exports", mimeType: "application/vnd.google-apps.folder", parents: [bookFolderId] },
-      fields: "id",
-    });
-    exportsFolderId = res.data.id!;
-  }
+  const exportsFolderId = await ensureFolder(drive, bookFolderId, "exports");
 
   const res = await drive.files.create({
     requestBody: { name: fileName, parents: [exportsFolderId] },
     media: { mimeType: "audio/mp4", body: Readable.from(buffer) },
-    fields: "id",
+    fields: "id,size",
   });
+  const fileId = res.data.id!;
 
-  return { fileId: res.data.id! };
+  await verifyUploadedSize(drive, fileId, fileName, buffer.length, res.data.size);
+
+  return { fileId };
 }
 
 /** Upload a processed take WAV to a "processed" subfolder in the book's chapters Drive folder */
@@ -286,30 +343,61 @@ export async function uploadProcessedTakeToDrive(
 ): Promise<{ fileId: string }> {
   const chaptersFolderId = await ensureChaptersFolder(userId, bookId);
   const drive = await getDriveClient(userId);
-
-  // Ensure processed subfolder inside chapters
-  const existing = await drive.files.list({
-    q: `'${chaptersFolderId}' in parents and name='processed' and mimeType='application/vnd.google-apps.folder' and trashed=false`,
-    fields: "files(id)",
-  });
-  let processedFolderId: string;
-  if (existing.data.files?.length) {
-    processedFolderId = existing.data.files[0].id!;
-  } else {
-    const res = await drive.files.create({
-      requestBody: { name: "processed", mimeType: "application/vnd.google-apps.folder", parents: [chaptersFolderId] },
-      fields: "id",
-    });
-    processedFolderId = res.data.id!;
-  }
+  const processedFolderId = await ensureFolder(drive, chaptersFolderId, "processed");
 
   const res = await drive.files.create({
     requestBody: { name: fileName, parents: [processedFolderId] },
     media: { mimeType: "audio/wav", body: Readable.from(buffer) },
-    fields: "id",
+    fields: "id,size",
   });
+  const fileId = res.data.id!;
 
-  return { fileId: res.data.id! };
+  await verifyUploadedSize(drive, fileId, fileName, buffer.length, res.data.size);
+
+  // Re-processing a chapter regenerates this file under the same name, so drop
+  // the superseded copies now that the replacement is uploaded and verified.
+  // Done in this order so there is never a moment with no processed copy.
+  for (const stale of await listFilesByName(drive, processedFolderId, fileName)) {
+    if (stale.id && stale.id !== fileId) {
+      await drive.files.delete({ fileId: stale.id }).catch(() => {});
+    }
+  }
+
+  return { fileId };
+}
+
+/**
+ * Upload a database snapshot to the HeirloomAudio root folder, off-site.
+ *
+ * Kept under one stable name so Drive holds the latest snapshot rather than an
+ * ever-growing pile: the previous copy is removed only after the new one is
+ * uploaded and size-verified, so there is never a window with no off-site copy.
+ * Deliberately NOT shared publicly, unlike the audio files.
+ */
+export async function uploadDbBackupToDrive(
+  userId: string,
+  buffer: Buffer,
+  fileName = "heirloom-db-backup.db"
+): Promise<{ fileId: string }> {
+  const rootFolderId = await ensureRootFolder(userId);
+  const drive = await getDriveClient(userId);
+
+  const res = await drive.files.create({
+    requestBody: { name: fileName, parents: [rootFolderId] },
+    media: { mimeType: "application/x-sqlite3", body: Readable.from(buffer) },
+    fields: "id,size",
+  });
+  const fileId = res.data.id!;
+
+  await verifyUploadedSize(drive, fileId, fileName, buffer.length, res.data.size);
+
+  for (const stale of await listFilesByName(drive, rootFolderId, fileName)) {
+    if (stale.id && stale.id !== fileId) {
+      await drive.files.delete({ fileId: stale.id }).catch(() => {});
+    }
+  }
+
+  return { fileId };
 }
 
 /** Rename a book's Drive folder to match a new book title (non-fatal) */

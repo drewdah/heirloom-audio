@@ -116,9 +116,23 @@ else
   echo "    Run: sudo bash $APP_DIR/scripts/cert-bootstrap.sh"
 fi
 
-echo "==> Installing nginx reload cron job..."
-( crontab -l 2>/dev/null | grep -v 'nginx -s reload' || true; echo "0 3 * * * docker exec heirloom-nginx nginx -s reload >> /var/log/nginx-reload.log 2>&1" ) | crontab -
-echo "    Cron job installed."
+echo "==> Installing cron jobs..."
+chmod +x "$APP_DIR/scripts/maintenance-cron.sh" 2>/dev/null || true
+(
+  crontab -l 2>/dev/null \
+    | grep -v 'nginx -s reload' \
+    | grep -v 'maintenance-cron.sh' \
+    || true
+  echo "0 3 * * * docker exec heirloom-nginx nginx -s reload >> /var/log/nginx-reload.log 2>&1"
+  # Retry any originals not yet copied to Drive, so backups converge without
+  # anyone clicking retry.
+  echo "*/10 * * * * bash $APP_DIR/scripts/maintenance-cron.sh backup-sweep >> /var/log/heirloom-maintenance.log 2>&1"
+  # Snapshot the database and push a copy off-site. The audio survives a lost
+  # droplet via Drive; without this the structure around it would not.
+  echo "0 4 * * * bash $APP_DIR/scripts/maintenance-cron.sh db-backup >> /var/log/heirloom-maintenance.log 2>&1"
+) | crontab -
+echo "    Cron jobs installed (nginx reload, backup sweep, DB backup)."
+echo "    NOTE: the maintenance jobs need SWEEP_SECRET set in $APP_DIR/.env."
 
 echo ""
 if [ ! -f "$APP_DIR/.env" ]; then
@@ -132,6 +146,8 @@ REDIS_URL=redis://redis:6379
 APP_URL=http://app:3000
 WHISPER_MODEL=tiny
 ALLOWED_EMAILS=
+SWEEP_SECRET=
+DB_BACKUP_DRIVE_EMAIL=
 EOF
   echo ""
   echo "  .env created at $APP_DIR/.env"

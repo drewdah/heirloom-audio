@@ -17,7 +17,15 @@ export interface BackupOptions {
   maxAttempts?: number;
   /** Base delay between retries (grows linearly per attempt). */
   delayMs?: number;
+  /**
+   * How long an in-flight attempt may hold its claim before another caller may
+   * reclaim it. Comfortably longer than a real upload (a few MB, up to three
+   * attempts with backoff), short enough that a crash heals within an hour.
+   */
+  staleClaimMs?: number;
 }
+
+export const DEFAULT_STALE_CLAIM_MS = 15 * 60_000;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const errMessage = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -38,6 +46,7 @@ export async function backupTake(takeId: string, opts: BackupOptions = {}): Prom
 
   const maxAttempts = opts.maxAttempts ?? 3;
   const delayMs = opts.delayMs ?? 1000;
+  const staleClaimMs = opts.staleClaimMs ?? DEFAULT_STALE_CLAIM_MS;
 
   const take = await prisma.take.findUnique({
     where: { id: takeId },
@@ -50,7 +59,7 @@ export async function backupTake(takeId: string, opts: BackupOptions = {}): Prom
     if (take.backupStatus !== "backed_up") {
       await prisma.take.update({
         where: { id: takeId },
-        data: { backupStatus: "backed_up", backupError: null },
+        data: { backupStatus: "backed_up", backupError: null, backupStartedAt: null },
       });
     }
     return;
@@ -59,7 +68,11 @@ export async function backupTake(takeId: string, opts: BackupOptions = {}): Prom
   if (!take.audioFileUrl) {
     await prisma.take.update({
       where: { id: takeId },
-      data: { backupStatus: "failed", backupError: "No local file to back up" },
+      data: {
+        backupStatus: "failed",
+        backupError: "No local file to back up",
+        backupStartedAt: null,
+      },
     });
     return;
   }
@@ -76,7 +89,11 @@ export async function backupTake(takeId: string, opts: BackupOptions = {}): Prom
   } catch (err) {
     await prisma.take.update({
       where: { id: takeId },
-      data: { backupStatus: "failed", backupError: `Local file unavailable: ${errMessage(err)}` },
+      data: {
+        backupStatus: "failed",
+        backupError: `Local file unavailable: ${errMessage(err)}`,
+        backupStartedAt: null,
+      },
     });
     return;
   }
@@ -89,7 +106,27 @@ export async function backupTake(takeId: string, opts: BackupOptions = {}): Prom
   const slug = take.chapter.title.replace(/[^a-zA-Z0-9]/g, "-").slice(0, 30);
   const driveName = `${orderStr}-${slug}-take${takeNumber}.${ext}`;
 
-  await prisma.take.update({ where: { id: takeId }, data: { backupStatus: "uploading" } });
+  // Claim the take atomically before uploading. `updateMany` with the guard in
+  // the WHERE clause is a compare-and-swap: exactly one caller can transition a
+  // take into 'uploading', so the sweep firing while a live retry is in flight
+  // can't produce two Drive copies (the second of which would orphan the first
+  // by overwriting audioDriveId). A claim older than staleClaimMs is treated as
+  // abandoned — that's what lets a take stranded by a restart be picked back up.
+  const claimedAt = new Date();
+  const staleCutoff = new Date(claimedAt.getTime() - staleClaimMs);
+  const claim = await prisma.take.updateMany({
+    where: {
+      id: takeId,
+      audioDriveId: null,
+      OR: [
+        { backupStatus: { not: "uploading" } },
+        { backupStartedAt: null },
+        { backupStartedAt: { lt: staleCutoff } },
+      ],
+    },
+    data: { backupStatus: "uploading", backupStartedAt: claimedAt },
+  });
+  if (claim.count === 0) return; // another attempt holds the claim
 
   let lastError: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -103,7 +140,12 @@ export async function backupTake(takeId: string, opts: BackupOptions = {}): Prom
       );
       await prisma.take.update({
         where: { id: takeId },
-        data: { audioDriveId: fileId, backupStatus: "backed_up", backupError: null },
+        data: {
+          audioDriveId: fileId,
+          backupStatus: "backed_up",
+          backupError: null,
+          backupStartedAt: null,
+        },
       });
       return;
     } catch (err) {
@@ -112,9 +154,15 @@ export async function backupTake(takeId: string, opts: BackupOptions = {}): Prom
     }
   }
 
+  // Release the claim alongside the failure so a retry isn't made to wait out
+  // the staleness window.
   await prisma.take.update({
     where: { id: takeId },
-    data: { backupStatus: "failed", backupError: errMessage(lastError) },
+    data: {
+      backupStatus: "failed",
+      backupError: errMessage(lastError),
+      backupStartedAt: null,
+    },
   });
 }
 
