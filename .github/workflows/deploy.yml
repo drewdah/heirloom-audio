@@ -29,12 +29,26 @@ jobs:
             docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d redis certbot whisper-worker app
 
             echo "==> Waiting for app to become healthy..."
+            APP_HEALTHY=0
             for i in $(seq 1 24); do
               STATUS=$(docker inspect heirloom-audio --format '{{.State.Health.Status}}' 2>/dev/null || echo unknown)
               echo "  [$i] app: $STATUS"
-              [ "$STATUS" = "healthy" ] && break
+              if [ "$STATUS" = "healthy" ]; then APP_HEALTHY=1; break; fi
               sleep 5
             done
+
+            # Fail here rather than letting nginx start and report the far less
+            # useful "dependency failed to start". The app's own logs are the
+            # only place the actual cause (a failed migration, a bad env var)
+            # ever appears, so always print them before giving up.
+            if [ "$APP_HEALTHY" != "1" ]; then
+              echo "==> ERROR: app never became healthy. Container logs follow:"
+              echo "--- docker logs heirloom-audio (last 120 lines) ---"
+              docker logs heirloom-audio --tail 120 2>&1 || true
+              echo "--- container state ---"
+              docker inspect heirloom-audio --format 'exit={{.State.ExitCode}} restarts={{.RestartCount}} status={{.State.Status}}' 2>&1 || true
+              exit 1
+            fi
 
             echo "==> Diagnostics before nginx start:"
             echo "--- ss port 443 ---"
