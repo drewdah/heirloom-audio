@@ -125,14 +125,69 @@ HeirloomAudio creates this folder structure in your Drive:
 ```
 My Drive/
 └── HeirloomAudio/
-    └── {Book Title}/
+    ├── heirloom-db-backup.db              # latest off-site DB snapshot
+    └── {Book Title} [{SHORTID}]/          # SHORTID = last 6 of the book ID, uppercased
         ├── cover.jpg
         ├── chapters/
-        │   ├── 01-Chapter-Name.m4a
-        │   └── ...
+        │   ├── 01-Introduction-take1.webm     # ORIGINAL recordings — never modified
+        │   ├── 02-The-Road-Ahead-take1.webm
+        │   └── processed/
+        │       └── {takeId}_processed.wav     # derived; regenerable from the original
         └── exports/
-            └── v1-2026-03-05.m4b
+            └── {Book_Title}_v2026-07-03-1742.m4b
 ```
+
+The short ID keeps two books with the same title apart. Originals are
+size-verified after upload and are the backup of record; everything else in the
+tree can be rebuilt from them.
+
+Locally the server stores takes and exports flat and ID-keyed
+(`public/takes/{takeId}.webm`, `public/exports/…m4b`) rather than in per-book
+directories — the per-book grouping exists in Drive and in the database.
+
+---
+
+## 💾 Backups & durability
+
+Three things protect a recording, in order of importance:
+
+1. **Originals on Drive.** Every take is uploaded to `chapters/` and its size
+   verified against the source bytes; a mismatch deletes the partial file and
+   retries rather than recording a bad upload as good. Before re-processing, any
+   original missing from local disk is pulled back down from Drive first, so
+   "re-process from the untouched original" survives losing the server disk.
+2. **The database.** `data/db/heirloom.db` is the only thing tying those Drive
+   files back to books, chapters, trim points and region offsets. It is
+   snapshotted with SQLite's `VACUUM INTO` (a consistent copy of a live DB —
+   unlike copying the file), rotated to the newest 14 under `data/db/backups/`,
+   and one copy pushed off-site to Drive.
+3. **Atomic local writes.** Take audio is written to a temp file, `fsync`'d,
+   renamed into place, and size-checked before the database records that the
+   file exists — a reader never sees a partial recording.
+
+`scripts/server-setup.sh` installs the cron jobs that keep 1 and 2 running:
+
+| Job | Schedule | What it does |
+| --- | --- | --- |
+| `maintenance-cron.sh backup-sweep` | every 10 min | Retries originals stuck `pending`/`failed`/`uploading` so backups converge without anyone clicking retry |
+| `maintenance-cron.sh db-backup` | daily 04:00 | Snapshots + rotates the DB and uploads a copy off-site |
+
+Both need `SWEEP_SECRET` set in `.env` — it authenticates the endpoints *and*
+gets passed into the container by `docker-compose`. Without it the endpoints
+stay disabled (401) and neither job does anything. Logs go to
+`/var/log/heirloom-maintenance.log`.
+
+Run either by hand to check them:
+
+```bash
+bash scripts/maintenance-cron.sh backup-sweep
+bash scripts/maintenance-cron.sh db-backup
+```
+
+`DB_BACKUP_DRIVE_EMAIL` picks which user's Drive receives the DB snapshot. Leave
+it blank when there is one Google-linked account (the usual case) and it is
+chosen automatically; set it once there are several, otherwise the off-site copy
+is skipped rather than guessed at.
 
 ---
 

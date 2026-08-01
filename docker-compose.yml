@@ -14,6 +14,11 @@ services:
       REDIS_URL: redis://redis:6379
       ALLOWED_EMAILS: ${ALLOWED_EMAILS:-}
       UPLOAD_DIR: /data/uploads
+      # Maintenance cron (scripts/maintenance-cron.sh) authenticates with this;
+      # unset leaves the admin endpoints disabled rather than open.
+      SWEEP_SECRET: ${SWEEP_SECRET:-}
+      DB_BACKUP_DRIVE_EMAIL: ${DB_BACKUP_DRIVE_EMAIL:-}
+      SKIP_DRIVE: ${SKIP_DRIVE:-}
     volumes:
       - ./data/db:/data/db
       - ./data/uploads:/data/uploads

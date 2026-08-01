@@ -31,12 +31,17 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
   if (!isDriveEnabled())
-    return NextResponse.json({ skipped: "drive_disabled", swept: 0, backedUp: 0, failed: 0 });
+    return NextResponse.json({ skipped: "drive_disabled", swept: 0, backedUp: 0, failed: 0, inFlight: 0 });
 
   // Only takes that still have a local original and no Drive copy yet.
+  //
+  // 'uploading' is included because a restart mid-upload strands a take there
+  // forever — invisible to both this sweep and the UI retry. It is safe to
+  // include: backupTake claims the take with a compare-and-swap and refuses to
+  // touch one whose claim is still fresh, so a live upload is never doubled.
   const stuck = await prisma.take.findMany({
     where: {
-      backupStatus: { in: ["pending", "failed"] },
+      backupStatus: { in: ["pending", "failed", "uploading"] },
       audioFileUrl: { not: null },
       audioDriveId: null,
     },
@@ -47,15 +52,19 @@ export async function POST(req: NextRequest) {
 
   let backedUp = 0;
   let failed = 0;
+  let inFlight = 0;
   for (const t of stuck) {
     await backupTake(t.id); // idempotent; records status/error on the take itself
     const after = await prisma.take.findUnique({
       where: { id: t.id },
       select: { backupStatus: true },
     });
+    // Still 'uploading' means backupTake declined the claim because a live
+    // attempt holds it — not a failure, just not ours to retry this tick.
     if (after?.backupStatus === "backed_up") backedUp++;
+    else if (after?.backupStatus === "uploading") inFlight++;
     else failed++;
   }
 
-  return NextResponse.json({ swept: stuck.length, backedUp, failed });
+  return NextResponse.json({ swept: stuck.length, backedUp, failed, inFlight });
 }

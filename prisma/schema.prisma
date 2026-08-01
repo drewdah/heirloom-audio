@@ -122,6 +122,7 @@ model Take {
   // Off-site backup of the original to Google Drive
   backupStatus     String    @default("pending") // pending | uploading | backed_up | failed
   backupError      String?   // last backup failure message, for surfacing/retry
+  backupStartedAt  DateTime? // when the in-flight attempt claimed this take (stale ⇒ reclaimable)
   fileSizeBytes   Int?
   durationSeconds Float?
   // Region this take replaces in the master recording (null = full replacement)

@@ -54,11 +54,30 @@ describe("POST /api/admin/backup-sweep", () => {
     const { POST } = await import("@/app/api/admin/backup-sweep/route");
     const res = await POST(req({ authorization: "Bearer s3cret" }));
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ swept: 2, backedUp: 2, failed: 0 });
+    expect(await res.json()).toEqual({ swept: 2, backedUp: 2, failed: 0, inFlight: 0 });
 
     // The two stuck takes are now backed up; the already-backed-up one is untouched
     const statuses = await prisma.take.groupBy({ by: ["backupStatus"], _count: true });
     expect(statuses).toEqual([{ backupStatus: "backed_up", _count: 3 }]);
+  });
+
+  it("rescues a take stranded in 'uploading' by a restart mid-upload", async () => {
+    process.env.SWEEP_SECRET = "s3cret";
+    // Before this was swept, such a take stayed 'uploading' forever: invisible
+    // to the sweep's status filter and to any UI retry.
+    await createTestTake(chapterId, {
+      label: "Stranded",
+      audioFileUrl: "/takes/stranded.webm",
+      backupStatus: "uploading",
+      backupStartedAt: new Date(Date.now() - 60 * 60_000), // claimed an hour ago
+    });
+
+    const { POST } = await import("@/app/api/admin/backup-sweep/route");
+    const res = await POST(req({ authorization: "Bearer s3cret" }));
+
+    expect(await res.json()).toEqual({ swept: 1, backedUp: 1, failed: 0, inFlight: 0 });
+    const take = await prisma.take.findFirst({ where: { label: "Stranded" } });
+    expect(take?.backupStatus).toBe("backed_up");
   });
 
   it("skips takes with no local original", async () => {
@@ -66,6 +85,6 @@ describe("POST /api/admin/backup-sweep", () => {
     await createTestTake(chapterId, { label: "NoFile", audioFileUrl: null, backupStatus: "failed" });
     const { POST } = await import("@/app/api/admin/backup-sweep/route");
     const res = await POST(req({ authorization: "Bearer s3cret" }));
-    expect(await res.json()).toEqual({ swept: 0, backedUp: 0, failed: 0 });
+    expect(await res.json()).toEqual({ swept: 0, backedUp: 0, failed: 0, inFlight: 0 });
   });
 });
