@@ -25,6 +25,8 @@ export async function GET(
     ext === "wav" ? "audio/wav" :
     ext === "mp3" ? "audio/mpeg" :
     ext === "ogg" ? "audio/ogg" :
+    ext === "m4a" ? "audio/mp4" :
+    ext === "aac" ? "audio/aac" :
     "audio/webm";
 
   return new NextResponse(buffer, {

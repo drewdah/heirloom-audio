@@ -15,4 +15,8 @@ COPY worker.py .
 RUN useradd --create-home --shell /bin/bash whisper
 USER whisper
 
+# Model cache, mounted as a volume in docker-compose.yml. A new volume copies this
+# directory's ownership, which is what lets the non-root user write to it.
+RUN mkdir -p /home/whisper/.cache/huggingface
+
 CMD ["python", "-u", "worker.py"]

@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Mic, X, Check, RefreshCw, AlertTriangle, Play, Square, Sparkles } from "lucide-react";
 import VUMeter from "@/components/studio/VUMeter";
+import { requestMicrophone, pickRecordingMimeType, describeRecordingError } from "@/lib/recording";
 
 // A guided, plain-language mic setup for non-technical narrators, as a 4-step wizard:
 //   1. Welcome        — friendly intro
@@ -22,8 +23,7 @@ const MIN_GAIN = 0.5;
 const MAX_GAIN = 8; // ~+18 dB — beyond this, guide the user to raise their system mic level
 
 // Voice detection / auto-stop tuning (rms of float time-domain data, 0..1)
-const DETECT_RMS = 0.03;       // step 2: "we heard you" — clear speech
-const VOICE_RMS = 0.012;       // step 3: voice present — low enough that soft word-tails still count (so it doesn't clip the last word)
+const VOICE_RMS = 0.012;       // voice present, used by steps 2 and 3 — low enough that soft word-tails still count (so it doesn't clip the last word)
 const SILENCE_HOLD_MS = 2500;  // clear silence after speech before we stop — long enough to allow expressive pauses mid-phrase
 const MIN_RECORD_MS = 2500;    // never auto-stop before this
 const MAX_RECORD_MS = 20000;   // hard cap
@@ -120,14 +120,13 @@ export default function MicCheckModal({ open, onClose }: Props) {
     setError(null);
     setVoiceDetected(false);
     try {
-      const s = await navigator.mediaDevices.getUserMedia({
-        // AGC off so we measure the true mic level and set a fixed gain.
-        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, sampleRate: 48000 },
-      });
+      // AGC off so we measure the true mic level and set a fixed gain.
+      const s = await requestMicrophone({ autoGainControl: false });
       streamRef.current = s;
       setStream(s);
-    } catch {
-      setError("We couldn't access your microphone. Please allow microphone access, then try again.");
+    } catch (err) {
+      console.error("[mic check] Failed to open the microphone:", err);
+      setError(describeRecordingError(err));
     }
   }
 
@@ -139,7 +138,7 @@ export default function MicCheckModal({ open, onClose }: Props) {
   // ── Per-frame level callback from the VU meter ───────────────────────────
   function handleLevel(rms: number) {
     if (step === "permission") {
-      if (rms > DETECT_RMS && !voiceDetected) setVoiceDetected(true);
+      if (rms > VOICE_RMS && !voiceDetected) setVoiceDetected(true);
       return;
     }
     if (step === "levels" && phase === "recording") {
@@ -172,15 +171,22 @@ export default function MicCheckModal({ open, onClose }: Props) {
   function beginRecording() {
     const s = streamRef.current;
     if (!s) { setError("Your microphone isn't connected. Let's redo the check."); setStep("permission"); return; }
-    const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus") ? "audio/webm;codecs=opus" : "audio/webm";
-    const recorder = new MediaRecorder(s, { mimeType });
+    let recorder: MediaRecorder;
+    try {
+      recorder = new MediaRecorder(s, { mimeType: pickRecordingMimeType() });
+    } catch (err) {
+      console.error("[mic check] Failed to start recording:", err);
+      setError(describeRecordingError(err));
+      setPhase("ready");
+      return;
+    }
     recorderRef.current = recorder;
     const chunks: Blob[] = [];
     recorder.ondataavailable = (e) => { if (e.data.size > 0) chunks.push(e.data); };
     recorder.onstop = async () => {
       clearTimers();
-      await analyze(new Blob(chunks, { type: mimeType }));
-      setPhase("recorded"); // stay on this screen for playback / redo / next
+      const ok = await analyze(new Blob(chunks, { type: recorder.mimeType }));
+      setPhase(ok ? "recorded" : "ready"); // stay on this screen for playback / redo / next
     };
     hasSpokenRef.current = false;
     recStartRef.current = performance.now();
@@ -195,7 +201,7 @@ export default function MicCheckModal({ open, onClose }: Props) {
     if (recorderRef.current?.state === "recording") recorderRef.current.stop();
   }
 
-  async function analyze(blob: Blob) {
+  async function analyze(blob: Blob): Promise<boolean> {
     try {
       const arrayBuf = await blob.arrayBuffer();
       const ctx = ctxRef.current ?? new AudioContext({ sampleRate: 48000 });
@@ -216,9 +222,11 @@ export default function MicCheckModal({ open, onClose }: Props) {
       setGain(g);
       // Even at max boost it's still well below target → hardware level is too low.
       setTooQuiet(rmsDb + 20 * Math.log10(g) < TARGET_RMS_DBFS - 8);
-    } catch {
+      return true;
+    } catch (err) {
+      console.error("[mic check] Failed to decode the sample:", err);
       setError("We couldn't read that recording. Let's try again.");
-      setPhase("ready");
+      return false;
     }
   }
 

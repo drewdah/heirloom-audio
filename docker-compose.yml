@@ -79,7 +79,8 @@ services:
       # Mount public/takes so worker can read locally-saved take files in dev
       - ./public/takes:/app/public/takes
       - ./public/exports:/app/public/exports
-      - whisper-models:/root/.cache/huggingface
+      # The worker runs as the "whisper" user, so the cache must be in its home
+      - whisper-model-cache:/home/whisper/.cache/huggingface
     depends_on:
       redis:
         condition: service_healthy
@@ -104,6 +105,6 @@ services:
 
 volumes:
   redis-data:
-  whisper-models:
+  whisper-model-cache:
   certbot-webroot:
   certbot-certs:
