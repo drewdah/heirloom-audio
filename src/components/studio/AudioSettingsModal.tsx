@@ -1,5 +1,6 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
+import { openMicrophone, closeMicrophone, describeRecordingError } from "@/lib/recording";
 import { X, Mic, SlidersHorizontal } from "lucide-react";
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -86,11 +87,8 @@ export default function AudioSettingsModal({ open, onClose }: AudioSettingsModal
   async function startTest() {
     setTestError(null);
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: agc, sampleRate: 48000 },
-      });
+      const { stream, ctx } = await openMicrophone({ autoGainControl: agc });
       streamRef.current = stream;
-      const ctx = new AudioContext({ sampleRate: 48000 });
       audioCtxRef.current = ctx;
       const source = ctx.createMediaStreamSource(stream);
       const gainNode = ctx.createGain();
@@ -105,17 +103,18 @@ export default function AudioSettingsModal({ open, onClose }: AudioSettingsModal
       // Don't connect to destination — we only want to meter, not play back
       setTesting(true);
       startMeterLoop(analyser);
-    } catch {
-      setTestError("Microphone access denied.");
+    } catch (err) {
+      console.error("[mic test] Failed to start:", err);
+      stopTest();
+      setTestError(describeRecordingError(err));
     }
   }
 
   function stopTest() {
     if (rafRef.current) cancelAnimationFrame(rafRef.current);
     rafRef.current = null;
-    streamRef.current?.getTracks().forEach(t => t.stop());
+    closeMicrophone(streamRef.current, audioCtxRef.current);
     streamRef.current = null;
-    audioCtxRef.current?.close();
     audioCtxRef.current = null;
     analyserRef.current = null;
     gainNodeRef.current = null;

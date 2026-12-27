@@ -5,6 +5,9 @@ import {
 } from "lucide-react";
 import { formatDuration, formatTimecode } from "@/lib/utils";
 import VUMeter from "@/components/studio/VUMeter";
+import {
+  RecordingError, openMicrophone, closeMicrophone, pickRecordingMimeType, recordingExtension, describeRecordingError,
+} from "@/lib/recording";
 import ClipList from "@/components/studio/ClipList";
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -199,17 +202,14 @@ export default function ChapterTimeline({
     pendingStartRef.current = start;
     setPendingStartSec(start);
 
+    let mic: Awaited<ReturnType<typeof openMicrophone>> | null = null;
     try {
-      const mediaStream = await navigator.mediaDevices.getUserMedia({
-        // AGC on by default keeps a healthy input level for non-technical narrators;
-        // manual micGain (below) applies on top and is the override when AGC is off.
-        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: agc, sampleRate: 48000 },
-      });
-      const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
-        ? "audio/webm;codecs=opus" : "audio/webm";
+      // AGC on by default keeps a healthy input level for non-technical narrators;
+      // manual micGain (below) applies on top and is the override when AGC is off.
+      mic = await openMicrophone({ autoGainControl: agc });
+      const { stream: mediaStream, ctx: recCtx } = mic;
 
       // Route through a GainNode so micGain slider applies to recorded audio
-      const recCtx = new AudioContext({ sampleRate: 48000 });
       const source = recCtx.createMediaStreamSource(mediaStream);
       const gainNode = recCtx.createGain();
       gainNode.gain.value = micGain;
@@ -224,15 +224,14 @@ export default function ChapterTimeline({
       gainNode.connect(dest);
       const processedStream = dest.stream;
 
-      const recorder = new MediaRecorder(processedStream, { mimeType });
+      const recorder = new MediaRecorder(processedStream, { mimeType: pickRecordingMimeType() });
       chunksRef.current = [];
       recorder.ondataavailable = (e) => { if (e.data.size > 0) chunksRef.current.push(e.data); };
 
       recorder.onstop = async () => {
-        mediaStream.getTracks().forEach(t => t.stop());
+        closeMicrophone(mediaStream, recCtx);
         gainNodeRef.current = null;
         gainAnalyserRef.current = null;
-        recCtx.close();
         setStream(null);
         setLiveEndSec(null);
         if (timerRef.current) clearInterval(timerRef.current);
@@ -240,13 +239,14 @@ export default function ChapterTimeline({
         const recordedDuration = (Date.now() - startTimeRef.current) / 1000;
         const regionStart = pendingStartRef.current ?? 0;
         const regionEnd = regionStart + recordedDuration;
+        const mimeType = recorder.mimeType || chunksRef.current[0]?.type || "audio/webm";
         const blob = new Blob(chunksRef.current, { type: mimeType });
 
         setRecState("uploading");
         try {
+          if (blob.size === 0) throw new RecordingError("No audio was captured. Please try again.");
           const fd = new FormData();
-          const ext = mimeType.includes("ogg") ? "ogg" : "webm";
-          fd.append("audio", new File([blob], `take.${ext}`, { type: mimeType }));
+          fd.append("audio", new File([blob], `take.${recordingExtension(mimeType)}`, { type: mimeType }));
           fd.append("duration", String(recordedDuration));
           fd.append("regionStart", String(regionStart));
           fd.append("regionEnd", String(regionEnd));
@@ -296,11 +296,16 @@ export default function ChapterTimeline({
         setElapsed(secs); // fractional — display handles rounding
         setLiveEndSec((pendingStartRef.current ?? 0) + secs);
       }, 50);
-    } catch {
-      setRecError("Microphone access denied.");
+    } catch (err) {
+      console.error("[recording] Failed to start:", err);
+      closeMicrophone(mic?.stream, mic?.ctx);
+      gainNodeRef.current = null;
+      gainAnalyserRef.current = null;
+      setRecError(describeRecordingError(err));
     }
+  // micGain/agc: without them, settings changed on this page are ignored until reload
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chapterId]);
+  }, [chapterId, micGain, agc]);
 
   const stopRecording = useCallback(() => {
     if (timerRef.current) clearInterval(timerRef.current);

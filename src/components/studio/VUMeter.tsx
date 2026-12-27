@@ -94,6 +94,7 @@ export default function VUMeter({ stream, isRecording, onLevel, height = 20 }: V
     }
 
     const audioCtx = new AudioContext();
+    audioCtx.resume().catch(() => {}); // Safari may create it suspended
     const analyser = audioCtx.createAnalyser();
     analyser.fftSize = 1024;
     analyser.smoothingTimeConstant = 0.6;
